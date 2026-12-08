@@ -45,14 +45,38 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $yarnLockPath = Join-Path $PWD "src\ui\yarn.lock"
+          $yarnLockTxt = Get-Content -LiteralPath $yarnLockPath -Raw -Encoding UTF8
+          function Get-YarnPkgVer([string]$pkg, [string]$fallback) {
+            $m = [regex]::Match($yarnLockTxt, '(?m)^"' + [regex]::Escape($pkg) + '@[^"]+":\r?\n\s+version\s+"([^"]+)"')
+            if ($m.Success) { return $m.Groups[1].Value }
+            return $fallback
+          }
+          $httpVer = Get-YarnPkgVer "@tauri-apps/plugin-http" "2.5.6"
+
           $cargoPath = Join-Path $PWD "src\src-tauri\Cargo.toml"
           $cargoTxt = Get-Content -LiteralPath $cargoPath -Raw -Encoding UTF8
           $oldHttp = 'tauri-plugin-http = "2"'
-          $newHttp = 'tauri-plugin-http = { version = "2", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "charset", "system-proxy", "cookies"] }'
+          $newHttp = "tauri-plugin-http = { version = `"=$httpVer`", default-features = false, features = [`"native-tls`", `"native-tls-alpn`", `"http2`", `"charset`", `"cookies`"] }"
           if (-not $cargoTxt.Contains($oldHttp)) {
             throw "Expected '$oldHttp' not found in $cargoPath"
           }
           $cargoTxt = $cargoTxt.Replace($oldHttp, $newHttp)
+
+          $pluginPins = @(
+            @{ Crate = "tauri-plugin-opener";     Npm = "@tauri-apps/plugin-opener";     Fallback = "2.5.3" },
+            @{ Crate = "tauri-plugin-deep-link";  Npm = "@tauri-apps/plugin-deep-link";  Fallback = "2.4.7" },
+            @{ Crate = "tauri-plugin-dialog";     Npm = "@tauri-apps/plugin-dialog";     Fallback = "2.6.0" },
+            @{ Crate = "tauri-plugin-os";         Npm = "@tauri-apps/plugin-os";         Fallback = "2.3.2" }
+          )
+          foreach ($pp in $pluginPins) {
+            $pv = Get-YarnPkgVer $pp.Npm $pp.Fallback
+            $pat = '(?m)^(\s*' + [regex]::Escape($pp.Crate) + '\s*=\s*)"[^"]+"'
+            $cargoTxt = [regex]::Replace($cargoTxt, $pat, ('$1"=' + $pv + '"'), 1)
+          }
+          $posVer = Get-YarnPkgVer "@tauri-apps/plugin-positioner" "2.3.1"
+          $cargoTxt = [regex]::Replace($cargoTxt, '(?m)^(\s*tauri-plugin-positioner\s*=\s*\{[^\r\n]*version\s*=\s*)"[^"]+"', ('$1"=' + $posVer + '"'), 1)
+
           $tauriPattern = '(?m)^(\s*tauri\s*=\s*\{[^\r\n]*features\s*=\s*\[)([^\]]*)(\])'
           if ($cargoTxt -notmatch 'custom-protocol') {
             if ($cargoTxt -notmatch $tauriPattern) {
@@ -64,6 +88,7 @@ jobs:
             throw "Failed to enable tauri custom-protocol feature in $cargoPath"
           }
           [System.IO.File]::WriteAllText($cargoPath, $cargoTxt, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Pinned tauri-plugin-http to =$httpVer (native-tls) and synced all Tauri plugins to yarn.lock."
 
           $manifestPath = Join-Path $PWD "src\package\AppxManifest.xml"
           $manifestTxt = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
