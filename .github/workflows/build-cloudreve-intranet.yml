@@ -64,6 +64,15 @@ jobs:
           $manifestTxt = $manifestTxt.Replace('Name="2106abslant.Cloudreve"', 'Name="Cloudreve.Intranet"')
           $manifestTxt = $manifestTxt.Replace('Publisher="CN=F536B6E6-7669-4531-8549-562FBE156594"', "Publisher=`"$pubCn`"")
           [System.IO.File]::WriteAllText($manifestPath, $manifestTxt, (New-Object System.Text.UTF8Encoding($true)))
+
+          $cmdRsPath = Join-Path $PWD "src\src-tauri\src\commands.rs"
+          $cmdRsTxt = Get-Content -LiteralPath $cmdRsPath -Raw -Encoding UTF8
+          $winEffPattern = '(?ms)WindowEffectsConfig\s*\{\s*effects:\s*vec!\[WindowEffect::Mica,\s*WindowEffect::Acrylic\],\s*state:\s*None,\s*radius:\s*None,\s*color:\s*None,\s*\}'
+          if ($cmdRsTxt -match $winEffPattern) {
+            $cmdRsTxt = [regex]::Replace($cmdRsTxt, $winEffPattern, "WindowEffectsConfig {`n        effects: vec![WindowEffect::Mica, WindowEffect::Acrylic],`n        ..Default::default()`n    }")
+            [System.IO.File]::WriteAllText($cmdRsPath, $cmdRsTxt, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Patched commands.rs WindowEffectsConfig with ..Default::default()."
+          }
           Write-Host "Patched Cargo.toml and AppxManifest.xml successfully."
 
       - name: Build frontend UI (ui/dist)
