@@ -53,6 +53,16 @@ jobs:
             throw "Expected '$oldHttp' not found in $cargoPath"
           }
           $cargoTxt = $cargoTxt.Replace($oldHttp, $newHttp)
+          $tauriPattern = '(?m)^(\s*tauri\s*=\s*\{[^\r\n]*features\s*=\s*\[)([^\]]*)(\])'
+          if ($cargoTxt -notmatch 'custom-protocol') {
+            if ($cargoTxt -notmatch $tauriPattern) {
+              throw "Expected tauri dependency with features=[...] not found in $cargoPath"
+            }
+            $cargoTxt = [regex]::Replace($cargoTxt, $tauriPattern, '$1$2, "custom-protocol"$3', 1)
+          }
+          if ($cargoTxt -notmatch 'custom-protocol') {
+            throw "Failed to enable tauri custom-protocol feature in $cargoPath"
+          }
           [System.IO.File]::WriteAllText($cargoPath, $cargoTxt, (New-Object System.Text.UTF8Encoding($false)))
 
           $manifestPath = Join-Path $PWD "src\package\AppxManifest.xml"
@@ -85,6 +95,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "yarn install failed" }
             yarn build
             if ($LASTEXITCODE -ne 0) { throw "yarn build failed" }
+            if (-not (Test-Path (Join-Path $PWD "dist\index.html"))) { throw "Frontend build output ui\dist\index.html not found" }
           } finally {
             Pop-Location
           }
@@ -95,7 +106,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Push-Location src
           try {
-            cargo build --release -p cloudreve-desktop --target x86_64-pc-windows-msvc
+            cargo build --release --bins -p cloudreve-desktop --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
           } finally {
             Pop-Location
@@ -209,7 +220,7 @@ jobs:
             '[使用步骤]',
             '1. 解压本压缩包到任意本地文件夹；',
             '2. 将服务端 D:\Cloudreve\ClientCert\rootCA.crt 放到本包的 cert\ 目录下（如同事电脑此前导入过则可跳过）；',
-            '3. 右键点击「一键离线安装-CloudreveDesktop内网版(请右键管理员运行).bat」-> 选择【以管理员身份运行】；',
+            '3. 右键点击「一键离线安装-CloudreveDesktop内网版-右键管理员运行.bat」-> 选择【以管理员身份运行】；',
             '4. 安装完成后从开始菜单打开「Cloudreve」，填入站点根地址 https://<内网域名>:18443（不要带 /dav）即可正常登录。'
           ) -join "`r`n"
           [System.IO.File]::WriteAllText("$bundleDir\离线安装说明.txt", $readme, $utf8Bom)
@@ -303,6 +314,9 @@ jobs:
             'Import-Module Dism -ErrorAction SilentlyContinue',
             '$msix = Get-ChildItem (Join-Path $scriptDir "packages") -Filter "*.msix*" -File | Select-Object -First 1',
             'if (-not $msix) { throw "未在 packages\ 找到 .msix 安装包！" }',
+            'Get-Process -Name ''*cloudreve-desktop*'' -ErrorAction SilentlyContinue | Stop-Process -Force',
+            'Get-AppxPackage -Name ''*Cloudreve.Intranet*'' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue',
+            'Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like ''*Cloudreve.Intranet*'' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue',
             'Add-AppxPackage -Path $msix.FullName',
             'try { Add-AppxProvisionedPackage -Online -PackagePath $msix.FullName -SkipLicense | Out-Null } catch { }',
             'Write-Host "[4/4] 校验安装结果..." -ForegroundColor Yellow',
@@ -310,7 +324,7 @@ jobs:
             'Write-Host "[OK] 安装完成！版本：$($pkg.Version)  包名：$($pkg.PackageFullName)" -ForegroundColor Green',
             'Write-Host "请从开始菜单打开 Cloudreve，站点 URL 填写 https://<内网域名>:18443（勿加 /dav）。" -ForegroundColor Cyan'
           ) -join "`r`n"
-          [System.IO.File]::WriteAllText("$bundleDir\一键离线安装-CloudreveDesktop内网版(请右键管理员运行).bat", $installBat, $enc936)
+          [System.IO.File]::WriteAllText("$bundleDir\一键离线安装-CloudreveDesktop内网版-右键管理员运行.bat", $installBat, $enc936)
 
           $uninstallBat = @(
             '@echo off',
@@ -325,7 +339,7 @@ jobs:
             'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process -Name ''*cloudreve-desktop*'' -EA SilentlyContinue | Stop-Process -Force; Get-AppxPackage -AllUsers ''*Cloudreve.Intranet*'' | Remove-AppxPackage -AllUsers -EA SilentlyContinue; Get-AppxProvisionedPackage -Online | Where-Object DisplayName -like ''*Cloudreve.Intranet*'' | Remove-AppxProvisionedPackage -Online -EA SilentlyContinue; Write-Host ''[OK] 卸载完成。'' -ForegroundColor Green"',
             'pause'
           ) -join "`r`n"
-          [System.IO.File]::WriteAllText("$bundleDir\卸载-CloudreveDesktop内网版(请右键管理员运行).bat", $uninstallBat, $enc936)
+          [System.IO.File]::WriteAllText("$bundleDir\卸载-CloudreveDesktop内网版-右键管理员运行.bat", $uninstallBat, $enc936)
 
           $zipOut = "$PWD\Cloudreve-Desktop-Intranet-v$ver-x64.zip"
           if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
