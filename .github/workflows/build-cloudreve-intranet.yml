@@ -1,0 +1,329 @@
+name: Build Cloudreve Desktop (Intranet Self-Signed TLS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloudreve_ref:
+        description: "Cloudreve Desktop Git 标签或分支"
+        required: true
+        default: "0.2.0"
+      publisher_cn:
+        description: "内网定制签名发布者 CN"
+        required: true
+        default: "CN=Cloudreve Intranet Client"
+      cert_years:
+        description: "代码签名证书有效期（年）"
+        required: true
+        default: "10"
+
+jobs:
+  build-intranet-msix:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Cloudreve Desktop source
+        uses: actions/checkout@v4
+        with:
+          repository: cloudreve/desktop
+          ref: ${{ inputs.cloudreve_ref }}
+          path: src
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Node.js and Yarn
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack
+        shell: pwsh
+        run: corepack enable
+
+      - name: Patch tauri-plugin-http (native-tls) and AppxManifest.xml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoPath = Join-Path $PWD "src\src-tauri\Cargo.toml"
+          $cargoTxt = Get-Content -LiteralPath $cargoPath -Raw -Encoding UTF8
+          $oldHttp = 'tauri-plugin-http = "2"'
+          $newHttp = 'tauri-plugin-http = { version = "2", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "charset", "system-proxy", "cookies"] }'
+          if (-not $cargoTxt.Contains($oldHttp)) {
+            throw "Expected '$oldHttp' not found in $cargoPath"
+          }
+          $cargoTxt = $cargoTxt.Replace($oldHttp, $newHttp)
+          [System.IO.File]::WriteAllText($cargoPath, $cargoTxt, (New-Object System.Text.UTF8Encoding($false)))
+
+          $manifestPath = Join-Path $PWD "src\package\AppxManifest.xml"
+          $manifestTxt = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+          $pubCn = "${{ inputs.publisher_cn }}".Trim()
+          if (-not $manifestTxt.Contains('Name="2106abslant.Cloudreve"') -or -not $manifestTxt.Contains('Publisher="CN=F536B6E6-7669-4531-8549-562FBE156594"')) {
+            throw "Expected Identity attributes not found in $manifestPath"
+          }
+          $manifestTxt = $manifestTxt.Replace('Name="2106abslant.Cloudreve"', 'Name="Cloudreve.Intranet"')
+          $manifestTxt = $manifestTxt.Replace('Publisher="CN=F536B6E6-7669-4531-8549-562FBE156594"', "Publisher=`"$pubCn`"")
+          [System.IO.File]::WriteAllText($manifestPath, $manifestTxt, (New-Object System.Text.UTF8Encoding($true)))
+          Write-Host "Patched Cargo.toml and AppxManifest.xml successfully."
+
+      - name: Build frontend UI (ui/dist)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location src\ui
+          try {
+            yarn install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { throw "yarn install failed" }
+            yarn build
+            if ($LASTEXITCODE -ne 0) { throw "yarn build failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Rust Tauri binary (x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location src
+          try {
+            cargo build --release -p cloudreve-desktop --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Pack MSIX via build-msix.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location src
+          try {
+            .\build-msix.ps1 -Arch x64 -SkipBuild
+            if ($LASTEXITCODE -ne 0) { throw "build-msix.ps1 failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Generate 10-year Code Signing cert and sign MSIX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pubCn = "${{ inputs.publisher_cn }}".Trim()
+          $years = [int]"${{ inputs.cert_years }}"
+          $now = Get-Date
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject $pubCn `
+            -FriendlyName "Cloudreve-Intranet-CodeSign" `
+            -KeyAlgorithm RSA `
+            -KeyLength 2048 `
+            -HashAlgorithm SHA256 `
+            -KeyExportPolicy Exportable `
+            -Provider "Microsoft Software Key Storage Provider" `
+            -NotBefore $now.AddDays(-1) `
+            -NotAfter $now.AddYears($years) `
+            -CertStoreLocation "Cert:\CurrentUser\My"
+
+          New-Item -ItemType Directory -Path "$PWD\out_cert" -Force | Out-Null
+          $cerPath = "$PWD\out_cert\Cloudreve-Intranet-CodeSign.cer"
+          $pfxPath = "$PWD\out_cert\temp_codesign.pfx"
+          $pfxPwd = [Guid]::NewGuid().ToString("N")
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          $secPwd = ConvertTo-SecureString -String $pfxPwd -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secPwd | Out-Null
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+
+          $msix = "$PWD\src\dist\Cloudreve.x64.msix"
+          & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $pfxPwd /tr "http://timestamp.digicert.com" /td SHA256 $msix
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Timestamp sign failed, retrying without timestamp..."
+            & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $pfxPwd $msix
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed" }
+          }
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          Remove-Item ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
+          Write-Host "Signed $msix successfully."
+
+      - name: Assemble offline installer bundle and ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $tauriCfg = Get-Content "$PWD\src\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $tauriCfg.version
+          $bundleDir = "$PWD\Cloudreve-Desktop-内网定制版-离线安装包"
+          foreach ($d in @($bundleDir, "$bundleDir\packages", "$bundleDir\cert", "$bundleDir\deps")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          $msixDest = "$bundleDir\packages\Cloudreve-Intranet-v$ver.x64.msix"
+          Copy-Item "$PWD\src\dist\Cloudreve.x64.msix" -Destination $msixDest -Force
+          Copy-Item "$PWD\out_cert\Cloudreve-Intranet-CodeSign.cer" -Destination "$bundleDir\cert\Cloudreve-Intranet-CodeSign.cer" -Force
+          $hash = (Get-FileHash -LiteralPath $msixDest -Algorithm SHA256).Hash
+
+          $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+          $enc936 = [System.Text.Encoding]::GetEncoding(936)
+
+          $certNote = @"
+[内网证书自动导入目录]
+1. 本目录自带的 Cloudreve-Intranet-CodeSign.cer 为内网定制版代码签名证书，一键安装脚本会自动导入本机信任，无需开启开发者模式；
+2. 请将你服务端 D:\Cloudreve\ClientCert\rootCA.crt 也复制到当前 cert\ 目录，安装脚本会一并自动导入，实现客户端信任内网自建 HTTPS 证书！
+"@ -replace "`r?`n", "`r`n"
+          [System.IO.File]::WriteAllText("$bundleDir\cert\把服务端rootCA.crt放这里可自动导入(可选).txt", $certNote, $utf8Bom)
+
+          $depsNote = @"
+[关于 Microsoft Edge WebView2 运行时]
+已更新的 Windows 10/11 通常已自带 WebView2；若部分纯内网精简版 Windows 10 提示缺少 WebView2，
+可下载微软官方 x64 离线包放入当前 deps\ 目录：
+https://go.microsoft.com/fwlink/?linkid=2124701
+"@ -replace "`r?`n", "`r`n"
+          [System.IO.File]::WriteAllText("$bundleDir\deps\如需离线补装WebView2请看说明.txt", $depsNote, $utf8Bom)
+
+          $readme = @"
+========================================================================
+  Cloudreve Desktop 内网定制版（支持自建 HTTPS 根证书）离线安装包
+========================================================================
+
+- 软件版本   ：v$ver (x64, 已打 native-tls 系统根证书库补丁)
+- 包标识名   ：Cloudreve.Intranet
+- 发布者     ：${{ inputs.publisher_cn }}
+- 主安装包   ：packages\Cloudreve-Intranet-v$ver.x64.msix
+- SHA256     ：$hash
+
+[使用步骤]
+1. 解压本压缩包到任意本地文件夹；
+2. 将服务端 D:\Cloudreve\ClientCert\rootCA.crt 放到本包的 cert\ 目录下（如同事电脑此前导入过则可跳过）；
+3. 右键点击「一键离线安装-CloudreveDesktop内网版(请右键管理员运行).bat」-> 选择【以管理员身份运行】；
+4. 安装完成后从开始菜单打开「Cloudreve」，填入站点根地址 https://<内网域名>:18443（不要带 /dav）即可正常登录。
+"@ -replace "`r?`n", "`r`n"
+          [System.IO.File]::WriteAllText("$bundleDir\离线安装说明.txt", $readme, $utf8Bom)
+
+          $installBat = @'
+@echo off
+setlocal EnableExtensions
+title Cloudreve Desktop 内网定制版一键离线安装
+
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo.
+    echo [错误] 本脚本必须以【管理员身份】运行！
+    echo 请关闭本窗口，右键点击本文件，选择「以管理员身份运行」。
+    echo.
+    pause
+    exit /b 1
+)
+
+set "CLOUDREVE_BAT_FILE=%~f0"
+set "CLOUDREVE_SCRIPT_DIR=%~dp0"
+set "CLOUDREVE_TMP_PS1=%TEMP%\Cloudreve_Intranet_Install_%RANDOM%_%RANDOM%.ps1"
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$enc936 = [System.Text.Encoding]::GetEncoding(936);" ^
+  "$raw = [System.IO.File]::ReadAllText($env:CLOUDREVE_BAT_FILE, $enc936);" ^
+  "$marker = ':___POWERSHELL_' + 'SCRIPT_START___';" ^
+  "$idx = $raw.IndexOf($marker);" ^
+  "if ($idx -lt 0) { throw 'Embedded script marker not found.' };" ^
+  "$nl = $raw.IndexOf([char]10, $idx);" ^
+  "if ($nl -lt 0) { throw 'Embedded script body empty.' };" ^
+  "$code = $raw.Substring($nl + 1);" ^
+  "[System.IO.File]::WriteAllText($env:CLOUDREVE_TMP_PS1, $code, (New-Object System.Text.UTF8Encoding($true)));"
+
+if errorlevel 1 (
+    if exist "%CLOUDREVE_TMP_PS1%" del /f /q "%CLOUDREVE_TMP_PS1%" >nul 2>&1
+    pause
+    exit /b 1
+)
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CLOUDREVE_TMP_PS1%" %*
+set "PS_EXIT=%errorlevel%"
+if exist "%CLOUDREVE_TMP_PS1%" del /f /q "%CLOUDREVE_TMP_PS1%" >nul 2>&1
+echo.
+pause
+exit /b %PS_EXIT%
+
+:___POWERSHELL_SCRIPT_START___
+$ErrorActionPreference = 'Stop'
+$scriptDir = $env:CLOUDREVE_SCRIPT_DIR.TrimEnd('\', '/')
+$osVer = [System.Environment]::OSVersion.Version
+if ($osVer.Major -lt 10 -or ($osVer.Major -eq 10 -and $osVer.Build -lt 18362)) {
+    throw "需要 Windows 10 1903 (Build 18362) 或 Windows 11 及以上版本。"
+}
+Write-Host "[1/4] 导入内网代码签名证书与 HTTPS 根证书..." -ForegroundColor Yellow
+$certDir = Join-Path $scriptDir "cert"
+if (Test-Path -LiteralPath $certDir) {
+    Get-ChildItem -LiteralPath $certDir -Filter "*.cer" -File | ForEach-Object {
+        & certutil.exe -addstore -f "Root" "$($_.FullName)" | Out-Null
+        & certutil.exe -addstore -f "TrustedPeople" "$($_.FullName)" | Out-Null
+        Write-Host "[OK] 已信任代码签名证书：$($_.Name)" -ForegroundColor Green
+    }
+    Get-ChildItem -LiteralPath $certDir -Filter "*.crt" -File | ForEach-Object {
+        & certutil.exe -addstore -f "Root" "$($_.FullName)" | Out-Null
+        Write-Host "[OK] 已信任 HTTPS 根证书：$($_.Name)" -ForegroundColor Green
+    }
+}
+Write-Host "`n[2/4] 检测 WebView2 运行时..." -ForegroundColor Yellow
+$wv2Keys = @(
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+    'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+    'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+)
+$wv2Ok = $false
+foreach ($k in $wv2Keys) {
+    if ((Test-Path $k) -and (Get-ItemProperty $k -ErrorAction SilentlyContinue).pv) { $wv2Ok = $true; break }
+}
+if (-not $wv2Ok) {
+    $wv2Exe = Get-ChildItem (Join-Path $scriptDir "deps") -Filter "*WebView2*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($wv2Exe) {
+        Start-Process -FilePath $wv2Exe.FullName -ArgumentList "/silent /install" -Wait
+        Write-Host "[OK] 已静默安装 WebView2。" -ForegroundColor Green
+    } else {
+        Write-Host "[!!] 未检测到 WebView2，若打开白屏请补装 deps\ 内的离线包。" -ForegroundColor DarkYellow
+    }
+} else {
+    Write-Host "[OK] WebView2 运行时已就绪。" -ForegroundColor Green
+}
+Write-Host "`n[3/4] 离线安装 Cloudreve Desktop 内网定制版..." -ForegroundColor Yellow
+Import-Module Appx -ErrorAction SilentlyContinue
+Import-Module Dism -ErrorAction SilentlyContinue
+$msix = Get-ChildItem (Join-Path $scriptDir "packages") -Filter "*.msix*" -File | Select-Object -First 1
+if (-not $msix) { throw "未在 packages\ 找到 .msix 安装包！" }
+Add-AppxPackage -Path $msix.FullName
+try { Add-AppxProvisionedPackage -Online -PackagePath $msix.FullName -SkipLicense | Out-Null } catch { }
+Write-Host "[4/4] 校验安装结果..." -ForegroundColor Yellow
+$pkg = Get-AppxPackage -Name "*Cloudreve.Intranet*" | Select-Object -First 1
+Write-Host "[OK] 安装完成！版本：$($pkg.Version)  包名：$($pkg.PackageFullName)" -ForegroundColor Green
+Write-Host "请从开始菜单打开 Cloudreve，站点 URL 填写 https://<内网域名>:18443（勿加 /dav）。" -ForegroundColor Cyan
+'@ -replace "`r?`n", "`r`n"
+          [System.IO.File]::WriteAllText("$bundleDir\一键离线安装-CloudreveDesktop内网版(请右键管理员运行).bat", $installBat, $enc936)
+
+          $uninstallBat = @'
+@echo off
+setlocal EnableExtensions
+title 卸载 Cloudreve Desktop 内网定制版
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [错误] 请右键「以管理员身份运行」！
+    pause
+    exit /b 1
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process -Name '*cloudreve-desktop*' -EA SilentlyContinue | Stop-Process -Force; Get-AppxPackage -AllUsers '*Cloudreve.Intranet*' | Remove-AppxPackage -AllUsers -EA SilentlyContinue; Get-AppxProvisionedPackage -Online | Where-Object DisplayName -like '*Cloudreve.Intranet*' | Remove-AppxProvisionedPackage -Online -EA SilentlyContinue; Write-Host '[OK] 卸载完成。' -ForegroundColor Green"
+pause
+'@ -replace "`r?`n", "`r`n"
+          [System.IO.File]::WriteAllText("$bundleDir\卸载-CloudreveDesktop内网版(请右键管理员运行).bat", $uninstallBat, $enc936)
+
+          $zipOut = "$PWD\Cloudreve-Desktop-Intranet-v$ver-x64.zip"
+          if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundleDir, $zipOut, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+          Write-Host "Generated artifact ZIP: $zipOut"
+
+      - name: Upload Intranet Offline Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloudreve-Desktop-Intranet-x64
+          path: Cloudreve-Desktop-Intranet-v*-x64.zip
+          if-no-files-found: error
